@@ -90,6 +90,11 @@ webtest memory-search --base-url http://127.0.0.1:18080 --task "Create a project
 
 ```text
 webtest-agent/
+├── datasets/                      # 三应用开发集及种子数据说明
+│   ├── 4gaboards/                 # 4gaBoards 场景、元数据和上传夹具
+│   ├── admidio/                   # Admidio 场景和元数据
+│   ├── discourse/                 # Discourse 场景和元数据
+│   └── README.md                  # 数据集说明和运行方法
 ├── examples/                      # 单场景 JSON 和批量 JSONL 示例
 ├── src/webtest_agent/
 │   ├── cli.py、__main__.py         # 命令行入口
@@ -97,11 +102,14 @@ webtest-agent/
 │   ├── service.py、runner.py       # 组装角色、调度动作、控制步数
 │   ├── planner.py、actor.py、assertor.py
 │   ├── browser.py、verifier.py     # 浏览器操作、观察和证据检查
+│   ├── files.py                   # 上传夹具和下载文件检查
+│   ├── memory.py                  # 跨运行经验的提取与检索
 │   ├── llm.py、models.py           # 模型客户端和数据结构
 │   ├── storage.py、evaluation.py   # 运行记录、材料导出和离线评测
 │   └── demo.py、demo_planner.py    # 本地购物车及固定演示流程
-├── tests/                         # 核心逻辑、存储和真实浏览器测试
+├── tests/                         # 核心逻辑、数据集、记忆与浏览器测试
 ├── .env.example                   # 模型配置模板
+├── .gitignore                     # 本地环境和运行材料的忽略规则
 ├── environment.yml                # Conda 环境
 ├── pyproject.toml                 # 包元数据、依赖及 webtest 命令
 ├── requirements-lock.txt          # 依赖版本清单
