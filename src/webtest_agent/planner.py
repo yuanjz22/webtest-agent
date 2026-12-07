@@ -1,10 +1,11 @@
 """Orchestrator agent: extract requirements and select the current testing objective."""
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, replace
 
 from .llm import (ACTION_HISTORY_RULE, SCENARIO_DATA_RULE, UNTRUSTED_DATA_RULE,
-                  AgentError, ModelClient, json_object, observation_content)
+                  AgentError, ModelClient, decision_history, json_object, observation_content)
 from .models import Checkpoint, MODEL_NAME, Observation, Scenario, TaskDirective
 
 
@@ -33,6 +34,19 @@ def parse_plan(payload: dict) -> list[Checkpoint]:
             seen.add(checkpoint.id)
             checkpoints.append(checkpoint)
     return checkpoints
+
+
+def _recover_plan_json(text: str, error: json.JSONDecodeError) -> dict:
+    """Supply the outer stage array's closing bracket before the final brace."""
+    prefix, suffix = text[:error.pos], text[error.pos:]
+    if suffix.rstrip() != "}" or not prefix.rstrip().endswith("]"):
+        raise error
+    payload = json.loads(prefix + "]" + suffix)
+    try:
+        parse_plan(payload)
+    except AgentError:
+        raise error from None
+    return payload
 
 
 def apply_stage_review(payload: dict, checkpoints: list[Checkpoint]) -> list[Checkpoint]:
@@ -93,25 +107,31 @@ class OrchestratorAgent:
 
     def plan(self, scenario: Scenario) -> list[Checkpoint]:
         prompt = (
-            "You are the ORCHESTRATOR of a Web testing team. Extract every stated check into ordered stages. "
-            'Return one JSON object with only "stages", an array of nonempty arrays of {id,description} '
-            "checkpoints. Use unique IDs across all stages. Group checks on the same state in one stage. "
-            "Start a new stage when another prescribed action must occur between checks. Every check tied "
-            "to a state that a subsequent action intentionally replaces MUST be in an earlier stage. "
-            'Example: "Enable feature, verify Enabled, then disable feature and verify Disabled" yields '
-            '{"stages":[[{"id":"C1","description":"After enabling the feature, verify Enabled."}],'
-            '[{"id":"C2","description":"After disabling the feature that was enabled, verify Disabled."}]]}. '
-            "A scenario that only checks the outcome at the end has one stage. Preserve all explicit checks, "
-            "including checks before submitting or at successive counts; do not invent new assertions for "
-            "ordinary clicks or typing. State the required preceding action and exact expected evidence "
-            "in each description. If no assertions are stated, specify the observable completion outcome. "
-            "Preserve ordering, prerequisites and object identity. Do not fabricate state or verdicts. "
+            "You are the ORCHESTRATOR of a Web testing team. Turn every stated check into a checkpoint. "
+            "Preserve ordering, prerequisites, object identity, and exact expected evidence. Include "
+            "the required preceding actions in the checkpoint description. Keep checks that share a "
+            "page state together. Start a new stage when an action must occur between checks, such as "
+            "changing a setting after verifying its previous value. Checks only at the end use one stage. "
+            "Do not invent assertions for ordinary clicks or typing. If there is no explicit check, "
+            "describe the observable completion outcome. Do not fabricate state or verdicts. "
+            "Preserve explicit checks about downloaded files and their contents. If the scenario requires "
+            "reimporting an exact download, include a check that the downloaded file was selected for upload. "
             + SCENARIO_DATA_RULE
-            + "Include each specified value in the checkpoint where it is used or verified. Resolve references "
-            "such as 'the item' to the specified object when its name is known."
+            + "Include each specified value where it is used or verified. Resolve references to named objects. "
+            'Return exactly one JSON object with only the key "stages". Each stage is a nonempty array '
+            'of objects with only "id" and "description". Use unique IDs across the whole plan. '
+            'Example JSON: {"stages":[[{"id":"C1","description":"Verify the feature shows Enabled."}],'
+            '[{"id":"C2","description":"After turning off the feature, verify it shows Disabled."}]]}. '
+            'For two checks on the same page state, keep one stage: '
+            '{"stages":[[{"id":"C1","description":"Verify the title shows Welcome."},'
+            '{"id":"C2","description":"Verify the status shows Ready."}]]}. '
+            "After closing the last checkpoint object, close the current stage array with ], "
+            "then close the outer stages array with a second ], and finally close the root object with }. "
+            "Before returning, check that the compact JSON ends with }]]}."
         )
         checkpoints = parse_plan(self.client.request("orchestrator", prompt,
-                                 {"scenario": scenario.description, "base_url": scenario.base_url}))
+                                 {"scenario": scenario.description, "base_url": scenario.base_url},
+                                 recover_json=_recover_plan_json))
         groups: list[list[dict]] = []
         for item in checkpoints:
             if item.stage == len(groups):
@@ -149,6 +169,7 @@ class OrchestratorAgent:
             + "Carry the original data into the objective when it is needed. Do not proceed on a substitute "
             "that was entered earlier by mistake. The supplied checkpoints are for the active stage. Achieve and verify this stage before "
             "doing any later operation that would change its evidence. "
+            "Use the observed file id in objectives that must reuse a saved download. "
             "Return only JSON with exactly checkpoint_ids (list of known ids), objective (string), "
             "reason (string), finish (boolean). The objective may include a necessary navigation or setup step "
             "toward the cited requirements. Prefer unresolved requirements; use error feedback to adjust the goal "
@@ -156,8 +177,9 @@ class OrchestratorAgent:
             "PASS/FAIL yourself: the actor and assertor do those jobs. Use finish=true only when no useful "
             "permitted work remains; it is a request to stop, NEVER a declaration of PASS."
         )
+        memory_rule, context = decision_history(history)
         content = {"scenario": scenario.description, "base_url": scenario.base_url,
                    "observation": observation_content(observation),
                    "checkpoints": [asdict(checkpoint) for checkpoint in checkpoints],
-                   "history": history[-12:], "remaining_steps": remaining_steps}
-        return parse_task(self.client.request("orchestrator", prompt, content), checkpoints)
+                   **context, "remaining_steps": remaining_steps}
+        return parse_task(self.client.request("orchestrator", prompt + memory_rule, content), checkpoints)

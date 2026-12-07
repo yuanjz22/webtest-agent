@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 MODEL_NAME = "deepseek-flash"
 MAX_STEPS = 35
 ACTION_KINDS = frozenset({"navigate", "reload", "click", "dblclick", "hover", "fill", "select",
-                          "scroll", "drag", "press", "wait", "finish"})
+                          "scroll", "drag", "press", "upload", "download", "wait", "finish"})
 CHECKPOINT_STATUSES = frozenset({"PENDING", "PASS", "FAIL", "UNKNOWN"})
 
 
@@ -47,8 +47,12 @@ class Action:
             raise ValueError("action target and value must be strings")
         if len(self.target) > 500 or len(self.value) > 20000:
             raise ValueError("action field exceeds size limit")
-        if self.kind in {"click", "dblclick", "hover", "fill", "select", "drag"} and not self.target:
+        if self.kind in {"click", "dblclick", "hover", "fill", "select", "drag", "upload", "download"} and not self.target:
             raise ValueError("action requires an observed element id")
+        if self.kind == "upload" and not self.value:
+            raise ValueError("upload requires an available file id")
+        if self.kind == "download" and self.value:
+            raise ValueError("download takes only an observed element id")
         if self.kind == "navigate" and not self.value:
             raise ValueError("navigate requires a URL in value")
         if self.kind == "reload" and (self.target or self.value):
@@ -88,6 +92,9 @@ class Observation:
     screenshot: str
     state_hash: str
     relative_times: list[dict[str, str]] = field(default_factory=list)
+    available_files: list[dict] = field(default_factory=list)
+    downloads: list[dict] = field(default_factory=list)
+    uploads: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -150,4 +157,6 @@ class RunReport:
     planner_kind: str = "llm"
     scenario: dict = field(default_factory=dict)
     agent_architecture: str = "three_role"
+    memory_mode: str = "off"
+    memory_update: dict = field(default_factory=dict)
 

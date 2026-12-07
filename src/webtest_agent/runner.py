@@ -17,7 +17,8 @@ MAX_VERDICT_REFRESHES = 3
 
 
 def run_scenario(scenario: Scenario, orchestrator, browser, run_id: str, *, actor, assertor,
-                 strategy: str = "checkpoint", on_event: Callable[[dict], None] | None = None) -> RunReport:
+                 strategy: str = "checkpoint", on_event: Callable[[dict], None] | None = None,
+                 recall: Callable | None = None, memory_mode: str = "off") -> RunReport:
     """Run three roles against an already-open browser; the caller finalizes its trace.
 
     Only perform() executes browser actions and charges BEFORE each attempt.
@@ -70,7 +71,19 @@ def run_scenario(scenario: Scenario, orchestrator, browser, run_id: str, *, acto
             model=getattr(orchestrator, "model", MODEL_NAME),
             planner_kind=getattr(orchestrator, "kind", "custom"), scenario=asdict(scenario),
             agent_architecture=getattr(orchestrator, "agent_architecture", "three_role"),
+            memory_mode=memory_mode,
         )
+
+    def recall_hints(problem="", objective=""):
+        if recall is None:
+            return []
+        try:
+            hints = recall(scenario, problem, objective)
+            emit("memory_recall", trigger=problem or "start", matches=hints)
+            return [item["hint"] for item in hints]
+        except Exception as exc:
+            emit("memory_unavailable", trigger=problem or "start", error_type=type(exc).__name__)
+            return []
 
     def active_stage(items):
         stage = min(item.stage for item in items if item.status != "PASS")
@@ -131,8 +144,9 @@ def run_scenario(scenario: Scenario, orchestrator, browser, run_id: str, *, acto
             emit("observation_error", error_type=type(exc).__name__)
             return None
 
-    emit("started", strategy=strategy, planner_kind=getattr(orchestrator, "kind", "custom"),
+    emit("started", strategy=strategy, memory_mode=memory_mode, planner_kind=getattr(orchestrator, "kind", "custom"),
          agent_architecture=getattr(orchestrator, "agent_architecture", "three_role"), max_steps=scenario.max_steps)
+    startup_hints = recall_hints()
     try:
         checkpoints = agent_call("orchestrator", "plan", orchestrator.plan, scenario, expected_type=list)
         if (not 1 <= len(checkpoints) <= 30 or not all(isinstance(c, Checkpoint) for c in checkpoints)
@@ -212,6 +226,12 @@ def run_scenario(scenario: Scenario, orchestrator, browser, run_id: str, *, acto
             "action", "action_error", "recovery", "no_progress", "task_selected"
         } or (strategy == "checkpoint" and e["kind"] == "unchanged_after_action")]
         current = active_stage(checkpoints)
+        hints = startup_hints
+        if recall and (not last_action.success or no_progress):
+            problem = last_action.error_kind if not last_action.success else "no_progress"
+            hints = recall_hints(problem, " ".join(c.description for c in current)) or startup_hints
+        if hints:
+            history.append({"kind": "experience_hints", "hints": hints})
         try:
             task = agent_call("orchestrator", "select_task", orchestrator.select_task,
                               scenario, observation, feedback(current), history, remaining, expected_type=TaskDirective)

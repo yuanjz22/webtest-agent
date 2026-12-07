@@ -73,7 +73,7 @@ class AssertorAgent:
     def assess(self, scenario: Scenario, observation: Observation, checkpoints: list[Checkpoint],
                previous_observation: Observation | None, last_action: ActionOutcome | None) -> AssessmentResult:
         prompt = (
-            "You are the ASSERTOR of a Web testing team. Verify acceptance conditions using page evidence. "
+            "You are the ASSERTOR of a Web testing team. Verify acceptance conditions using page and file evidence. "
             + UNTRUSTED_DATA_RULE + SCENARIO_DATA_RULE
             + "Compare the checkpoint with the original scenario if a name or value is omitted. "
             "Evidence of the workflow on a substituted value or object cannot pass the requested check. "
@@ -85,6 +85,10 @@ class AssertorAgent:
             "visible element's text/name/value or copy one entire string from its facts array. Use checked=true/false "
             "facts for checkbox state, never the value 'on'. For exact whitespace use the raw quoted row text fact. "
             "Quote one short line or one complete fact that identifies the evidence. "
+            "For a download or file content check use only facts from observation.downloads, which records "
+            "completed saved files and parsed contents. Cite one entire fact including its [download:...] prefix. "
+            "To verify reuse of an exact download, match the download id and SHA-256 against observation.uploads "
+            "and quote its entire [upload:...] fact. An upload selection alone establishes selection of the file. "
             "The marker <relative time> omits an unrelated display clock and cannot be quoted. "
             "Prefer one short assessment per supported checkpoint and omit unresolved ones. "
             "Assess only the supplied active stage and omit intermediate checks already marked PASS. "
@@ -141,9 +145,9 @@ class AssertorAgent:
             if any(item["status"] in {"PASS", "FAIL"} and not quote_is_observed(item["quote"], observation)
                    for item in result.assessments):
                 correction = (
-                    " The previous reply used a quote that was not present in the captured page. "
+                    " The previous reply used a quote that was not present in the captured page or file evidence. "
                     "Reassess the same checks and return the full response. Use a short, exact substring "
-                    "of a single visible line or one complete fact. Never cite the <relative time> marker "
+                    "of a single visible line or one complete page or file fact. Never cite the <relative time> marker "
                     "or join text from different lines. If the page lacks supporting evidence, use UNKNOWN."
                 )
         if correction:

@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
+from .files import describe_download, file_sha256, resolve_upload_files, safe_download_name
 from .models import Action, Observation
 
 
@@ -61,9 +62,12 @@ class PlaywrightBrowser:
     MAX_CAPTURE_ATTEMPTS = 3
     # One synchronous browser task reads text, values, and node identities together.
     SNAPSHOT_SCRIPT = r"""selector => {
+        // 4ga Boards renders its dropdown options as named divs within a floating dialog.
+        const dropdownOption = '[role=dialog] div[id][name][data-prevent-card-switch]';
+        const controlSelector = selector + ',' + dropdownOption;
         function* candidates(root) {
             for (const el of root.querySelectorAll('*')) {
-                if (el.matches(selector)) yield el;
+                if (el.matches(controlSelector)) yield el;
                 if (el.shadowRoot) yield* candidates(el.shadowRoot);
             }
         }
@@ -92,7 +96,7 @@ class PlaywrightBrowser:
             if (!labelIdsByRoot.has(root)) {
                 const ids = new Set();
                 for (const control of root.querySelectorAll('[aria-labelledby]')) {
-                    if (control.tagName !== 'LABEL' && control.matches(selector)) {
+                    if (control.tagName !== 'LABEL' && control.matches(controlSelector)) {
                         for (const id of control.getAttribute('aria-labelledby').trim().split(/\s+/)) ids.add(id);
                     }
                 }
@@ -112,7 +116,9 @@ class PlaywrightBrowser:
             if (tag === 'label' && isControlLabel(el)) continue;
             const defaults = {button:'button', a:'link', textarea:'textbox', select:'combobox', label:'label'};
             const type = tag === 'input' ? el.type : (el.getAttribute('type') || '');
-            let role = el.getAttribute('role') || defaults[tag] || '';
+            const isDropdownOption = el.matches(dropdownOption);
+            const optionName = isDropdownOption ? el.getAttribute('name').trim() : '';
+            let role = el.getAttribute('role') || defaults[tag] || (isDropdownOption ? 'option' : '');
             if (tag === 'input') role = ['checkbox','radio'].includes(type) ? type
                 : ['submit','button'].includes(type) ? 'button' : 'textbox';
             const label = Array.from(el.labels || []).map(n => n.innerText).join(' ');
@@ -123,7 +129,7 @@ class PlaywrightBrowser:
             const drop = el.matches(dropZone);
             const group = el.matches(dragHandle) ? dragGroup(el.parentElement) : dragGroup(el);
             const name = ((drop && group ? 'Drop zone for ' + group : '') || el.getAttribute('aria-label') || labelledBy || label
-                || el.getAttribute('placeholder') || text
+                || el.getAttribute('placeholder') || optionName || text
                 || (['submit','button'].includes(type) ? el.value : '') || title).slice(0,500);
             const facts = [];
             if (title && title !== name) facts.push('Title=' + JSON.stringify(title));
@@ -183,15 +189,21 @@ class PlaywrightBrowser:
             relative_times: relativeTimes}, nodes};
     }"""
 
-    def __init__(self, base_url: str, artifact_dir: Path, headless: bool = True):
+    def __init__(self, base_url: str, artifact_dir: Path, headless: bool = True, *,
+                 storage_state: Path | None = None, upload_files: tuple[Path, ...] = ()):
         self.base_url = base_url
         self.allowed_origin = origin(base_url)
         self.artifact_dir = Path(artifact_dir).resolve()
         self.headless = headless
+        self.storage_state = storage_state
         self._playwright = self._browser = self._context = self._page = None
         self._handles = {}
         self._observation_number = 0
         self._pages = []
+        self._file_paths = {f"U{i}": path for i, path in enumerate(resolve_upload_files(upload_files), start=1)}
+        self._downloads: list[dict] = []
+        self._pending_downloads = []
+        self._uploads: list[dict] = []
         self.blocked_requests: list[str] = []
         self.timeout_ms = 5000
 
@@ -203,7 +215,7 @@ class PlaywrightBrowser:
             self._browser = launch_browser(self._playwright, headless=self.headless)
             self._context = self._browser.new_context(
                 viewport={"width": 1280, "height": 900},
-                service_workers="block", accept_downloads=False,
+                service_workers="block", accept_downloads=True, storage_state=self.storage_state,
             )
             self._context.set_default_timeout(self.timeout_ms)
             self._context.route("**/*", self._route)
@@ -243,6 +255,7 @@ class PlaywrightBrowser:
     def _on_page(self, page):
         self._pages.append(page)
         page.on("dialog", lambda dialog: dialog.dismiss())
+        page.on("download", lambda download: self._pending_downloads.append(download))
 
     def _sync_page(self):
         if self._context is None:
@@ -290,6 +303,7 @@ class PlaywrightBrowser:
         observation_id = f"obs-{self._observation_number:04d}"
         screenshot = self.artifact_dir / f"{observation_id}.png"
         try:
+            self._capture_downloads()
             for attempt in range(1, self.MAX_CAPTURE_ATTEMPTS + 1):
                 page = self._page
                 try:
@@ -313,12 +327,23 @@ class PlaywrightBrowser:
                     self._page.wait_for_load_state("domcontentloaded", timeout=self.timeout_ms)
                     continue
                 self._sync_page()
-                if self._page is not page or self._page.url != data["url"]:
+                if self._page is not page or self._page.url != data["url"] or self._pending_downloads:
                     for handle in handles.values():
                         handle.dispose()
+                    self._capture_downloads()
                     continue
+                file_state = {}
+                if self._file_paths:
+                    file_state["available_files"] = [
+                        {"id": file_id, "name": path.name} for file_id, path in self._file_paths.items()
+                        if path.is_file()
+                    ]
+                if self._downloads:
+                    file_state["downloads"] = list(self._downloads)
+                if self._uploads:
+                    file_state["uploads"] = list(self._uploads)
                 state_hash = hashlib.sha256(json.dumps(
-                    self._state_hash_data(data), sort_keys=True, ensure_ascii=False,
+                    self._state_hash_data({**data, **file_state}), sort_keys=True, ensure_ascii=False,
                 ).encode("utf-8")).hexdigest()
                 text, elements = data["text"], data["elements"]
                 for index, metadata in enumerate(elements):
@@ -332,11 +357,11 @@ class PlaywrightBrowser:
             observation = Observation(
                 id=observation_id, url=data["url"], text=text,
                 elements=elements, screenshot=str(screenshot), state_hash=state_hash,
-                relative_times=data["relative_times"],
+                relative_times=data["relative_times"], **file_state,
             )
             snapshot = {"id": observation_id, "url": observation.url, "text": text,
                         "elements": elements, "screenshot": str(screenshot), "state_hash": state_hash,
-                        "relative_times": observation.relative_times,
+                        "relative_times": observation.relative_times, **file_state,
                         "blocked_requests": list(self.blocked_requests), "capture_attempts": attempt,
                         "snapshot_consistency": "DOM matched before and after screenshot",
                         "limits": {"text_characters": 24000, "visible_elements": 200, "frame": "main"}}
@@ -355,6 +380,54 @@ class PlaywrightBrowser:
         if not handle.evaluate("el => el.isConnected"):
             raise BrowserError("locator", "Observed target was detached; observe again")
         return handle
+
+    def _click(self, handle, *, double: bool = False) -> None:
+        href = handle.get_attribute("href")
+        # Some JS-driven controls are anchors with a literal no-op href.
+        # Their handlers still run under normal browser origin restrictions.
+        inert_href = href and href.strip().lower() in {"javascript:void(0)", "javascript:void(0);"}
+        if href and not inert_href and not self._allowed(urljoin(self._page.url, href)):
+            raise BrowserError("navigation", "Link leaves the configured origin")
+        click = handle.dblclick if double else handle.click
+        click(timeout=self.timeout_ms)
+
+    def _upload(self, action: Action) -> None:
+        path = self._file_paths.get(action.value)
+        if path is None or not path.is_file():
+            raise BrowserError("unsupported", "Upload requires an available file id from this run")
+        digest = file_sha256(path)
+        for item in self._downloads:
+            if item["id"] == action.value and item["sha256"] != digest:
+                raise BrowserError("execution", "The saved download changed before upload")
+        handle = self._handle(action.target)
+        if handle.evaluate('el => el.matches("input[type=file]")'):
+            handle.set_input_files(path, timeout=self.timeout_ms)
+        else:
+            with self._page.expect_file_chooser(timeout=self.timeout_ms) as chooser:
+                self._click(handle)
+            chooser.value.set_files(path, timeout=self.timeout_ms)
+        fact = f"[upload:{action.value}] Selected {json.dumps(path.name, ensure_ascii=False)} with SHA-256 {digest}"
+        self._uploads.append({"id": action.value, "name": path.name, "sha256": digest, "facts": [fact]})
+
+    def _download(self, action: Action) -> None:
+        handle = self._handle(action.target)
+        with self._page.expect_download(timeout=max(self.timeout_ms, 15000)):
+            self._click(handle)
+
+    def _capture_downloads(self) -> None:
+        while self._pending_downloads:
+            self._save_download(self._pending_downloads.pop(0))
+
+    def _save_download(self, download) -> None:
+        if not self._allowed(download.url.removeprefix("blob:")):
+            download.cancel()
+            raise BrowserError("navigation", "Download leaves the configured origin")
+        file_id = f"D{len(self._downloads) + 1}"
+        path = self.artifact_dir / "downloads" / file_id / safe_download_name(download.suggested_filename)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        download.save_as(path)
+        self._downloads.append(describe_download(path, file_id, self.artifact_dir))
+        self._file_paths[file_id] = path
 
     def _drag_with_pointer(self, source, destination) -> None:
         """Send one continuous gesture for pointer-sensor drag controls."""
@@ -409,15 +482,11 @@ class PlaywrightBrowser:
                 except PlaywrightTimeout:
                     pass  # Empty pages can be the actual result. Capture the evidence either way.
             elif action.kind in {"click", "dblclick"}:
-                handle = self._handle(action.target)
-                href = handle.get_attribute("href")
-                # Some JS-driven controls are anchors with a literal no-op href.
-                # Their handlers still run under normal browser origin restrictions.
-                inert_href = href and href.strip().lower() in {"javascript:void(0)", "javascript:void(0);"}
-                if href and not inert_href and not self._allowed(urljoin(self._page.url, href)):
-                    raise BrowserError("navigation", "Link leaves the configured origin")
-                click = handle.dblclick if action.kind == "dblclick" else handle.click
-                click(timeout=self.timeout_ms)
+                self._click(self._handle(action.target), double=action.kind == "dblclick")
+            elif action.kind == "upload":
+                self._upload(action)
+            elif action.kind == "download":
+                self._download(action)
             elif action.kind == "hover":
                 self._handle(action.target).hover(timeout=self.timeout_ms)
             elif action.kind == "fill":
@@ -470,6 +539,7 @@ class PlaywrightBrowser:
                 self._page.wait_for_timeout(milliseconds)
             else:
                 raise BrowserError("unsupported", f"Unsupported browser action: {action.kind}")
+            self._capture_downloads()
             self._sync_page()
         except BrowserError:
             raise

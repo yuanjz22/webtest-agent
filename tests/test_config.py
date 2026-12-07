@@ -67,7 +67,8 @@ def test_app_loads_dotenv_and_reports_presence_without_values(local_config):
     assert "https://example.invalid/v1" not in response.text
 
 
-def test_cli_run_loads_dotenv_before_execution(local_config, monkeypatch):
+@pytest.mark.parametrize("with_file", [False, True])
+def test_cli_run_loads_dotenv_before_execution(local_config, monkeypatch, with_file):
     (local_config / ".env").write_text(
         "MODEL_BASE_URL=https://example.invalid/v1\nMODEL_API_KEY=test-cli-key\n",
         encoding="utf-8",
@@ -79,15 +80,22 @@ def test_cli_run_loads_dotenv_before_execution(local_config, monkeypatch):
         "base_url": "http://127.0.0.1:18080",
     }), encoding="utf-8")
     observed = {}
+    fixture = local_config / "proof.txt"
+    args = ["run", str(scenario_file), "--artifacts", str(local_config / "artifacts")]
+    if with_file:
+        fixture.write_text("Upload fixture", encoding="utf-8")
+        args += ["--upload-file", fixture.name]
 
-    def execute_without_network(*args):
+    def execute_without_network(*args, upload_files=()):
         observed["base_url"] = os.environ.get("MODEL_BASE_URL")
         observed["api_key"] = os.environ.get("MODEL_API_KEY")
+        observed["upload_files"] = upload_files
         return {"verdict": "PASS", "steps": 0}
 
     monkeypatch.setattr("webtest_agent.service.execute_run", execute_without_network)
 
-    result = main(["run", str(scenario_file), "--artifacts", str(local_config / "artifacts")])
+    result = main(args)
 
     assert result == 0
-    assert observed == {"base_url": "https://example.invalid/v1", "api_key": "test-cli-key"}
+    assert observed == {"base_url": "https://example.invalid/v1", "api_key": "test-cli-key",
+                        "upload_files": (fixture.resolve(),) if with_file else ()}

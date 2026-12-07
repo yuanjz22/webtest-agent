@@ -10,6 +10,7 @@ from .assertor import AssertorAgent
 from .browser import PlaywrightBrowser
 from .demo_planner import DemoPlanner
 from .llm import ModelClient
+from .memory import ExperienceMemory
 from .models import Scenario
 from .planner import OrchestratorAgent
 from .runner import run_scenario
@@ -17,10 +18,13 @@ from .storage import RunStore
 
 
 def execute_run(store: RunStore, scenario: Scenario, run_id: str,
-                mode: str = "llm", strategy: str = "checkpoint") -> dict:
+                mode: str = "llm", strategy: str = "checkpoint", memory_mode: str = "off",
+                storage_state: Path | None = None, *, upload_files: tuple[Path, ...] = ()) -> dict:
     """Persist terminal status even if browser startup or model setup fails."""
     if mode not in {"llm", "demo"} or strategy not in {"baseline", "checkpoint"}:
         raise ValueError("Unsupported execution mode or strategy")
+    if memory_mode not in {"off", "read", "learn"} or (mode == "demo" and memory_mode != "off"):
+        raise ValueError("Memory modes read and learn require a real model run")
     store.set_status(run_id, "running")
     directory = store.artifact_dir(run_id)
     directory.mkdir(parents=True, exist_ok=True)
@@ -38,14 +42,29 @@ def execute_run(store: RunStore, scenario: Scenario, run_id: str,
             orchestrator = OrchestratorAgent(client)
             actor = ActorAgent(client)
             assertor = AssertorAgent(client)
-        with PlaywrightBrowser(scenario.base_url, directory) as browser:
+        memory = None
+        def recall(scenario, problem, objective):
+            nonlocal memory
+            if memory is None:
+                memory = ExperienceMemory(store)
+            return memory.recall(scenario, problem, objective)
+
+        browser_options = {"storage_state": storage_state} if storage_state else {}
+        if upload_files:
+            browser_options["upload_files"] = upload_files
+        with PlaywrightBrowser(scenario.base_url, directory, **browser_options) as browser:
             report = run_scenario(scenario, orchestrator, browser, run_id, actor=actor, assertor=assertor,
-                                  strategy=strategy, on_event=on_event)
+                                  strategy=strategy, on_event=on_event, memory_mode=memory_mode,
+                                  recall=recall if memory_mode != "off" else None)
         # The browser context has closed and finalized trace.zip before publishing.
+        if memory_mode == "learn":
+            try:
+                memory = memory or ExperienceMemory(store)
+                report.memory_update = {"indexed": memory.learn(asdict(report))}
+            except Exception as exc:
+                report.memory_update = {"error_type": type(exc).__name__}
         store.save(report)
-        data = asdict(report)
-        (directory / "report.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        return data
+        return asdict(report)
     except Exception as exc:
         # Do not expose request headers or model credentials in the API response.
         message = str(exc)

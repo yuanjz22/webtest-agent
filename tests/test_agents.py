@@ -165,13 +165,52 @@ def test_orchestrator_plan_rejects_empty_duplicate_or_prejudged_requirements(pay
         parse_plan(payload)
 
 
+@pytest.mark.parametrize(
+    "finish_reason,extra_fields,recoverable",
+    [("stop", {}, True), ("length", {}, False), ("stop", {"status": "PASS"}, False)],
+)
+def test_plan_recovers_only_a_completed_valid_plan_missing_its_last_array_close(
+    model_env, monkeypatch, finish_reason, extra_fields, recoverable,
+):
+    monkeypatch.setenv("MODEL_BASE_URL", "https://api.deepseek.com")
+    items = [
+        {"id": "C1", "description": "Verify the post shows the Wiki badge."},
+        {"id": "C2", "description": "Verify the body includes the label [gloves].", **extra_fields},
+    ]
+    malformed = json.dumps({"stages": [items]})[:-2] + "}"
+
+    def fake_urlopen(request, timeout):
+        content = json.loads(json.loads(request.data)["messages"][1]["content"])
+        if "stages" in content:
+            return response({"stages": [["C1", "C2"]]})
+        return io.BytesIO(json.dumps({"choices": [{
+            "finish_reason": finish_reason, "message": {"content": malformed},
+        }]}).encode("utf-8"))
+
+    monkeypatch.setattr("webtest_agent.llm.urlopen", fake_urlopen)
+    client = ModelClient()
+    planner = OrchestratorAgent(client)
+    scenario = Scenario("wiki", "Open the post and verify its Wiki badge and body.", "http://localhost")
+    if recoverable:
+        checks = planner.plan(scenario)
+        assert [(c.id, c.description, c.stage) for c in checks] == [
+            (item["id"], item["description"], 0) for item in items
+        ]
+        assert client.usage["json_repairs"] == 1
+    else:
+        with pytest.raises(AgentError, match="valid JSON object"):
+            planner.plan(scenario)
+        assert "json_repairs" not in client.usage
+    assert client.usage["requests"] == 2
+
+
 def test_plan_review_preserves_evidence_across_a_later_state_change():
     plan = {"stages": [[{"id": "on", "description": "Confirm both alerts are enabled."},
                         {"id": "badge", "description": "Confirm the banner says Enabled."},
                         {"id": "off", "description": "Disable the alerts and confirm both are off."}]]}
 
     class Client:
-        def request(self, role, prompt, content):
+        def request(self, role, prompt, content, *, recover_json=None):
             if "stages" not in content:
                 return plan
             assert content["stages"] == plan["stages"]
@@ -204,7 +243,9 @@ def test_task_directive_requires_a_valid_scope_and_cannot_judge(changes):
         parse_task(payload, [Checkpoint("C1", "Check result")])
 
 
-def test_shared_client_keeps_fixed_model_and_does_not_expose_local_provider_config(model_env, monkeypatch):
+@pytest.mark.parametrize("host", ["api.deepseek.com", "model.invalid"])
+def test_shared_client_keeps_fixed_model_and_does_not_expose_local_provider_config(model_env, monkeypatch, host):
+    monkeypatch.setenv("MODEL_BASE_URL", "https://" + host)
     captured = []
     def fake_urlopen(request, timeout):
         captured.append(request)
@@ -214,9 +255,45 @@ def test_shared_client_keeps_fixed_model_and_does_not_expose_local_provider_conf
     client.model = "cannot-change-the-fixed-request-model"
     assert client.request("actor", "system", {"task": "local test"}) == {"ok": True}
     payload = json.loads(captured[0].data)
+    assert payload.get("response_format") == ({"type": "json_object"} if host == "api.deepseek.com" else None)
     assert payload["model"] == MODEL_NAME
     assert captured[0].get_header("Authorization") == "Bearer unit-test-only-key"
     assert "unit-test-only-key" not in json.dumps(client.usage)
+
+
+@pytest.mark.parametrize("second_output_valid", [True, False])
+def test_deepseek_retries_invalid_json_once_and_counts_both_requests(
+    model_env, monkeypatch, second_output_valid,
+):
+    monkeypatch.setenv("MODEL_BASE_URL", "https://api.deepseek.com")
+    requests = []
+    malformed = {
+        "choices": [{"message": {"content": '{"stages":[[]}'}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 3},
+    }
+
+    def fake_urlopen(request, timeout):
+        requests.append(json.loads(request.data))
+        if second_output_valid and len(requests) == 2:
+            return response({"stages": [[{"id": "C1", "description": "Verify result"}]]})
+        return io.BytesIO(json.dumps(malformed).encode("utf-8"))
+
+    monkeypatch.setattr("webtest_agent.llm.urlopen", fake_urlopen)
+    client = ModelClient()
+    if second_output_valid:
+        result = client.request("orchestrator", "Generate a plan in JSON.", {"scenario": "Verify result"})
+        assert result["stages"][0][0]["description"] == "Verify result"
+    else:
+        with pytest.raises(AgentError, match="valid JSON object"):
+            client.request("orchestrator", "Generate a plan in JSON.", {"scenario": "Verify result"})
+    first, retry = requests
+    assert first["response_format"] == retry["response_format"] == {"type": "json_object"}
+    assert "thinking" not in first and "thinking" not in retry
+    assert first["messages"][1] == retry["messages"][1]
+    assert "arrays and objects are closed" in retry["messages"][0]["content"]
+    assert client.usage["by_role"]["orchestrator"] == {
+        "requests": 2, "input_tokens": 20, "output_tokens": 6,
+    }
 
 
 def test_unknown_token_usage_is_not_reported_as_zero(model_env, monkeypatch):

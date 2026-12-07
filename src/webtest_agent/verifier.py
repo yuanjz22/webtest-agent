@@ -21,9 +21,24 @@ def element_supports_quote(element: dict, quote: str) -> bool:
 
 
 def quote_is_observed(quote: str, observation: Observation) -> bool:
-    """Ground a quote in rendered text or a captured visible element's textual fields."""
+    """Ground a quote in page text, a visible control, or recorded file evidence."""
     if not isinstance(quote, str) or not quote.strip() or "[redacted]" in quote:
         return False
+    if quote.startswith("[download:"):
+        if not observation.screenshot:
+            return False
+        root = Path(observation.screenshot).resolve().parent
+        for download in observation.downloads:
+            if quote in download.get("facts", []):
+                path = (root / download["path"]).resolve()
+                try:
+                    return (path.is_relative_to(root / "downloads") and path.is_file()
+                            and path.stat().st_size == download["size_bytes"])
+                except OSError:
+                    return False
+        return False
+    if quote.startswith("[upload:"):
+        return any(quote in item.get("facts", []) for item in observation.uploads)
     if quote in observation.text:
         return True
     return any(element_supports_quote(element, quote) for element in observation.elements)
@@ -43,6 +58,9 @@ def terminal_evidence_still_current(before: Observation, after: Observation,
                                     requirements: str, quotes: list[str]) -> bool:
     """Allow a display clock to tick if its absolute value and the evidence stay the same."""
     if before.url != after.url:
+        return False
+    if any(not quote_is_observed(quote, after) for quote in quotes
+           if quote.startswith(("[download:", "[upload:"))):
         return False
     if before.state_hash == after.state_hash:
         return True
@@ -66,7 +84,7 @@ def terminal_evidence_still_current(before: Observation, after: Observation,
             return None
         elements = [{key: mask(value) if key in ("text", "name") and isinstance(value, str) else value
                      for key, value in item.items() if key != "id"} for item in observation.elements]
-        return mask(observation.text), elements
+        return mask(observation.text), elements, observation.downloads, observation.uploads
 
     old_state = normalized(before)
     return old_state is not None and old_state == normalized(after)
@@ -126,7 +144,7 @@ def apply_assessments(checkpoints: list[Checkpoint], assessments: list[dict],
             if not isinstance(evidence, list) or evidence != [observation.id]:
                 rejection = "assessment must cite the current observation exactly once"
             elif not quote_is_observed(quote, observation):
-                rejection = "quote is not grounded in observed page text or visible element fields"
+                rejection = "quote is not grounded in observed page or file evidence"
             elif not observation.screenshot or not Path(observation.screenshot).is_file():
                 rejection = "saved screenshot is missing"
             elif not isinstance(reason, str) or not reason.strip():

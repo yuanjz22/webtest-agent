@@ -13,7 +13,7 @@ from webtest_agent.demo import DEMO_SCENARIO, demo_server
 from webtest_agent.models import Action, Checkpoint, Scenario
 from webtest_agent.service import execute_run
 from webtest_agent.storage import RunStore
-from webtest_agent.verifier import apply_assessments
+from webtest_agent.verifier import apply_assessments, quote_is_observed
 
 
 class OriginTests(unittest.TestCase):
@@ -297,6 +297,92 @@ class BrowserIntegrationTests(unittest.TestCase):
                 opened = browser.observe()
                 browser.execute(Action("click", self._target(opened, "Menu action")))
                 self.assertIn("Done", {element["name"] for element in browser.observe().elements})
+
+    def test_clicks_a_named_div_option_inside_a_dropdown_dialog(self):
+        html = """
+        <p id="selection">Choose a project</p>
+        <div role="dialog">
+          <div id="spring" name="Spring Readiness" data-prevent-card-switch>Spring Readiness</div>
+          <div id="atlas" name="Atlas Release" data-prevent-card-switch>Atlas Release <span>2</span></div>
+          <div id="hidden" name="Hidden Project" data-prevent-card-switch hidden>Hidden Project</div>
+        </div>
+        <div id="elsewhere" name="Outside the dropdown" data-prevent-card-switch>Other content</div>
+        <script>
+          const option = document.getElementById('atlas');
+          option.addEventListener('click', () => {
+            document.getElementById('selection').textContent = 'Selected project: Atlas Release';
+            option.parentElement.hidden = true;
+          });
+        </script>
+        """
+        with demo_server() as url, tempfile.TemporaryDirectory() as directory:
+            with PlaywrightBrowser(url, Path(directory)) as browser:
+                browser.execute(Action("navigate", value=url))
+                browser._page.set_content(html)
+                opened = browser.observe()
+                options = {(el["dom_id"], el["name"]) for el in opened.elements if el["role"] == "option"}
+                self.assertEqual(options, {("spring", "Spring Readiness"), ("atlas", "Atlas Release")})
+
+                browser.execute(Action("click", self._target(opened, "Atlas Release")))
+                selected = browser.observe()
+                self.assertIn("Selected project: Atlas Release", selected.text)
+                self.assertFalse(any(el["role"] == "option" for el in selected.elements))
+
+    def test_upload_and_reuse_a_real_download_with_file_evidence(self):
+        html = """
+        <button onclick="document.getElementById('file').click()">Choose fixture</button>
+        <input type="file" id="file" hidden>
+        <a href="/members.csv">Export CSV</a>
+        <p id="loaded"></p>
+        <script>
+          document.getElementById('file').onchange = async event => {
+            const file = event.target.files[0];
+            document.getElementById('loaded').textContent = file.name + ' ' + await file.text();
+          };
+        </script>
+        """
+        csv_data = "First name;Surname;City\nSofia;Reed;Cedar Bay\n".encode("utf-8-sig")
+        with demo_server() as url, tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "proof.txt"
+            fixture.write_text("fixture payload", encoding="utf-8")
+            artifacts = root / "run"
+            with PlaywrightBrowser(url, artifacts, upload_files=(fixture,)) as browser:
+                browser._context.route(url + "/transfer", lambda route: route.fulfill(
+                    content_type="text/html", body=html))
+                browser._context.route(url + "/members.csv", lambda route: route.fulfill(
+                    headers={"content-type": "text/csv", "content-disposition": 'attachment; filename="members.csv"'},
+                    body=csv_data))
+                browser.execute(Action("navigate", value=url + "/transfer"))
+                start = browser.observe()
+                self.assertEqual(start.available_files, [{"id": "U1", "name": "proof.txt"}])
+                chooser = self._target(start, "Choose fixture")
+                with self.assertRaisesRegex(BrowserError, "available file id"):
+                    browser.execute(Action("upload", chooser, str(fixture)))
+                browser.execute(Action("upload", chooser, "U1"))
+                browser._page.get_by_text("proof.txt fixture payload", exact=True).wait_for()
+                uploaded = browser.observe()
+                browser.execute(Action("click", self._target(uploaded, "Export CSV")))
+                completed = browser.observe()
+                download, = completed.downloads
+                self.assertEqual(download["id"], "D1")
+                self.assertEqual((artifacts / download["path"]).read_bytes(), csv_data)
+                self.assertNotEqual(uploaded.state_hash, completed.state_hash)
+                quote = '[download:D1] CSV row 1 ["Sofia", "Reed", "Cedar Bay"]'
+                self.assertTrue(quote_is_observed(quote, completed))
+                uploaded.text = quote
+                self.assertFalse(quote_is_observed(quote, uploaded))
+
+                browser.execute(Action("download", self._target(completed, "Export CSV")))
+                downloaded_again = browser.observe()
+                self.assertEqual([file["id"] for file in downloaded_again.downloads], ["D1", "D2"])
+                browser.execute(Action("upload", self._target(downloaded_again, "Choose fixture"), "D1"))
+                browser._page.get_by_text("members.csv", exact=False).wait_for()
+                final = browser.observe()
+                self.assertIn("Sofia;Reed;Cedar Bay", final.text)
+                self.assertEqual(final.uploads[-1]["id"], "D1")
+                self.assertEqual(final.uploads[-1]["sha256"], download["sha256"])
+            self.assertEqual((artifacts / download["path"]).read_bytes(), csv_data)
 
     def test_pointer_drag_uses_the_observed_drop_area_with_its_list_context(self):
         html = """
